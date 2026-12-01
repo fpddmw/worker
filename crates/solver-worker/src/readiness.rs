@@ -1577,6 +1577,7 @@ mod tests {
                 failure_reason: None,
                 used_equal_fallback: false,
                 volume_fallback_to_one_count: 0,
+                annual_volume_fallback_reason: None,
                 geography_tier: Some(CompiledProviderGeographyTier::SameCountry),
                 supply_region_source: Some(
                     CompiledProviderSupplyRegionSource::ConsumerProcessLocation,
@@ -1601,6 +1602,7 @@ mod tests {
                 failure_reason: Some(CompiledProviderFailureReason::NoProviderCandidates),
                 used_equal_fallback: false,
                 volume_fallback_to_one_count: 0,
+                annual_volume_fallback_reason: None,
                 geography_tier: None,
                 supply_region_source: Some(
                     CompiledProviderSupplyRegionSource::ConsumerProcessLocation,
