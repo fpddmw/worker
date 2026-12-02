@@ -3,8 +3,8 @@ use suitesparse_ffi::CscMatrix;
 
 mod productivity;
 pub use productivity::{
-    ProductivityStatus, SccBlockDiagnostic, SccEdge, SccProductivityReport,
-    preflight_scc_productivity,
+    FeedbackPolicyBand, FeedbackPolicyThresholds, ProductivityStatus, SccBlockDiagnostic, SccEdge,
+    SccProductivityReport, preflight_scc_productivity,
 };
 
 /// Validator status for matrix pre-check.

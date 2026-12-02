@@ -5036,6 +5036,7 @@ fn compile_signed_flow_balances(
             failure_reason,
             used_equal_fallback,
             volume_fallback_to_one_count,
+            annual_volume_fallback_reason,
             geography_tier,
             allocations,
         ) = if gate.unresolved {
@@ -5047,6 +5048,7 @@ fn compile_signed_flow_balances(
                 Some(CompiledProviderFailureReason::LineageOverlapRequiresBinding),
                 false,
                 0,
+                None,
                 None,
                 Vec::new(),
             )
@@ -5067,6 +5069,7 @@ fn compile_signed_flow_balances(
                 None,
                 false,
                 0,
+                None,
                 Some(provider_geography_tier(
                     supply_region_anchor.location.as_deref(),
                     balancing_meta.location.as_deref(),
@@ -5097,6 +5100,7 @@ fn compile_signed_flow_balances(
                         None,
                         resolution.used_equal_fallback,
                         resolution.volume_fallback_to_one_count,
+                        resolution.annual_volume_fallback_reason,
                         resolution.geography_tier,
                         resolution
                             .allocations
@@ -5117,6 +5121,7 @@ fn compile_signed_flow_balances(
                         false,
                         0,
                         None,
+                        None,
                         Vec::new(),
                     )
                 }
@@ -5129,6 +5134,7 @@ fn compile_signed_flow_balances(
                 Some(no_balancing_reference_failure_reason(candidate_ports)),
                 false,
                 0,
+                None,
                 None,
                 Vec::new(),
             )
@@ -5147,9 +5153,7 @@ fn compile_signed_flow_balances(
             failure_reason,
             used_equal_fallback,
             volume_fallback_to_one_count,
-            annual_volume_fallback_reason: (used_equal_fallback
-                && resolution_strategy == Some(CompiledProviderResolutionStrategy::SplitByProcessVolume))
-                .then_some(solver_worker::compiled_graph::AnnualVolumeFallbackReason::IncompleteAnnualVolumeTier),
+            annual_volume_fallback_reason,
             geography_tier,
             supply_region_source: Some(supply_region_anchor.source),
             supply_region_location: supply_region_anchor.location.clone(),
@@ -6431,6 +6435,8 @@ struct MultiProviderResolution {
     resolution_strategy: CompiledProviderResolutionStrategy,
     used_equal_fallback: bool,
     volume_fallback_to_one_count: i32,
+    annual_volume_fallback_reason:
+        Option<solver_worker::compiled_graph::AnnualVolumeFallbackReason>,
     geography_tier: Option<CompiledProviderGeographyTier>,
 }
 
@@ -6615,6 +6621,7 @@ fn resolve_multi_provider(
             resolution_strategy: CompiledProviderResolutionStrategy::SplitEqual,
             used_equal_fallback: false,
             volume_fallback_to_one_count: 0,
+            annual_volume_fallback_reason: None,
             geography_tier: None,
         }
     };
@@ -6672,6 +6679,7 @@ fn resolve_multi_provider(
                 resolution_strategy: CompiledProviderResolutionStrategy::BestProviderStrict,
                 used_equal_fallback: false,
                 volume_fallback_to_one_count: 0,
+                annual_volume_fallback_reason: None,
                 geography_tier: None,
             }))
         }
@@ -6699,6 +6707,7 @@ fn resolve_multi_provider(
                 resolution_strategy: CompiledProviderResolutionStrategy::SplitByEvidence,
                 used_equal_fallback: false,
                 volume_fallback_to_one_count: 0,
+                annual_volume_fallback_reason: None,
                 geography_tier: None,
             }))
         }
@@ -6722,6 +6731,7 @@ fn resolve_multi_provider(
                 resolution_strategy: CompiledProviderResolutionStrategy::SplitByEvidence,
                 used_equal_fallback: false,
                 volume_fallback_to_one_count: 0,
+                annual_volume_fallback_reason: None,
                 geography_tier: None,
             }))
         }
@@ -6767,9 +6777,9 @@ fn split_by_process_volume(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let ineligible_count = eligible.iter().filter(|volume| volume.is_none()).count();
-    let used_equal_fallback = selected_providers.len() >= 2 && ineligible_count != 0;
+    let incomplete_tier = selected_providers.len() >= 2 && ineligible_count != 0;
     let largest = eligible.iter().flatten().copied().fold(0.0, f64::max);
-    let weights = if selected_providers.len() == 1 || used_equal_fallback {
+    let weights = if selected_providers.len() == 1 || incomplete_tier {
         vec![1.0 / selected_providers.len() as f64; selected_providers.len()]
     } else {
         let scaled = eligible
@@ -6784,9 +6794,13 @@ fn split_by_process_volume(
     Ok(MultiProviderResolution {
         allocations: selected_providers.into_iter().zip(weights).collect(),
         resolution_strategy: CompiledProviderResolutionStrategy::SplitByProcessVolume,
-        used_equal_fallback,
+        // Incomplete annual-volume tiers fall back to equal shares without triggering equal-fallback readiness blockers.
+        used_equal_fallback: false,
         volume_fallback_to_one_count: i32::try_from(ineligible_count)
             .map_err(|_| anyhow::anyhow!("ineligible annual volume count overflow"))?,
+        annual_volume_fallback_reason: incomplete_tier.then_some(
+            solver_worker::compiled_graph::AnnualVolumeFallbackReason::IncompleteAnnualVolumeTier,
+        ),
         geography_tier: Some(selected_tier),
     })
 }
@@ -15392,7 +15406,11 @@ mod tests {
         };
 
         assert_eq!(resolution.volume_fallback_to_one_count, 1);
-        assert!(resolution.used_equal_fallback);
+        assert!(!resolution.used_equal_fallback);
+        assert_eq!(
+            resolution.annual_volume_fallback_reason,
+            Some(solver_worker::compiled_graph::AnnualVolumeFallbackReason::IncompleteAnnualVolumeTier)
+        );
         assert_eq!(resolution.allocations.len(), 2);
         assert_eq!(resolution.allocations[0].0, 1);
         assert_close(resolution.allocations[0].1, 0.5);
@@ -15404,6 +15422,7 @@ mod tests {
             "year 2024, 5000t",
             "20 m3/year",
             "500 kg/year",
+            "500kg/year",
         ] {
             process_meta[1].declared_annual_volume = super::AnnualVolume::parse("1 t/year");
             process_meta[2].declared_annual_volume = super::AnnualVolume::parse(text);
@@ -15412,12 +15431,16 @@ mod tests {
                     super::normalized_annual_volume(meta, Some("kg"));
             }
             let result = super::split_by_process_volume(&exchange, &[1, 2], &process_meta).unwrap();
-            if text == "500 kg/year" {
-                assert!(!result.used_equal_fallback);
+            assert!(!result.used_equal_fallback);
+            if matches!(text, "500 kg/year" | "500kg/year") {
+                assert_eq!(result.annual_volume_fallback_reason, None);
                 assert_close(result.allocations[0].1, 2.0 / 3.0);
                 assert_close(result.allocations[1].1, 1.0 / 3.0);
             } else {
-                assert!(result.used_equal_fallback);
+                assert_eq!(
+                    result.annual_volume_fallback_reason,
+                    Some(solver_worker::compiled_graph::AnnualVolumeFallbackReason::IncompleteAnnualVolumeTier)
+                );
                 assert_eq!(result.allocations, vec![(1, 0.5), (2, 0.5)]);
             }
         }

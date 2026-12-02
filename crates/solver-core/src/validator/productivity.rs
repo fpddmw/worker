@@ -3,16 +3,135 @@ use suitesparse_ffi::CscMatrix;
 
 const NONPRODUCTIVE_TOLERANCE: f64 = 1e-12;
 const MAX_ITERATIONS: usize = 2_048;
+const MAX_BALANCING_SWEEPS: usize = 64;
+const BALANCING_TOLERANCE: f64 = 1e-11;
+const DEFAULT_WARNING_RHO: f64 = 0.70;
+const DEFAULT_STRICT_BLOCK_RHO: f64 = 0.80;
 
-/// Feedback classification for a nonnegative supply matrix.
+/// Mathematical productivity classification for a nonnegative supply matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProductivityStatus {
     Productive,
+    Singular,
+    NonProductive,
+    Indeterminate,
+    SignedOrUnsupported,
+}
+
+/// Policy-level feedback classification derived from SCC spectral bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedbackPolicyBand {
+    Acceptable,
     WarningHighFeedback,
     StrictBlockedFeedback,
+    Singular,
     NonProductive,
+    Indeterminate,
     SignedOrUnsupported,
+}
+
+/// Configurable spectral-radius thresholds for policy-level feedback classification.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FeedbackPolicyThresholds {
+    pub warning_rho: f64,
+    pub strict_block_rho: f64,
+}
+
+impl Default for FeedbackPolicyThresholds {
+    fn default() -> Self {
+        Self::new(DEFAULT_WARNING_RHO, DEFAULT_STRICT_BLOCK_RHO)
+    }
+}
+
+impl FeedbackPolicyThresholds {
+    #[must_use]
+    pub const fn new(warning_rho: f64, strict_block_rho: f64) -> Self {
+        Self {
+            warning_rho,
+            strict_block_rho,
+        }
+    }
+
+    fn is_valid(self) -> bool {
+        self.warning_rho.is_finite()
+            && self.strict_block_rho.is_finite()
+            && self.warning_rho >= 0.0
+            && self.warning_rho <= self.strict_block_rho
+            && self.strict_block_rho < 1.0 - NONPRODUCTIVE_TOLERANCE
+    }
+
+    fn classify_productive_rho(self, rho: f64) -> FeedbackPolicyBand {
+        if rho >= self.strict_block_rho {
+            FeedbackPolicyBand::StrictBlockedFeedback
+        } else if rho >= self.warning_rho {
+            FeedbackPolicyBand::WarningHighFeedback
+        } else {
+            FeedbackPolicyBand::Acceptable
+        }
+    }
+
+    /// Classify a single SCC block under these policy thresholds.
+    #[must_use]
+    pub fn classify_block(self, block: &SccBlockDiagnostic) -> FeedbackPolicyBand {
+        if !self.is_valid() {
+            return FeedbackPolicyBand::Indeterminate;
+        }
+        match block.status {
+            ProductivityStatus::SignedOrUnsupported => FeedbackPolicyBand::SignedOrUnsupported,
+            ProductivityStatus::NonProductive => FeedbackPolicyBand::NonProductive,
+            ProductivityStatus::Singular => FeedbackPolicyBand::Singular,
+            ProductivityStatus::Indeterminate => FeedbackPolicyBand::Indeterminate,
+            ProductivityStatus::Productive => {
+                let Some([lo, hi]) = block.rho_bounds.or_else(|| block.rho.map(|rho| [rho, rho]))
+                else {
+                    return FeedbackPolicyBand::Indeterminate;
+                };
+                if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                    return FeedbackPolicyBand::Indeterminate;
+                }
+                let lo_band = self.classify_productive_rho(lo);
+                let hi_band = self.classify_productive_rho(hi);
+                if lo_band == hi_band {
+                    lo_band
+                } else {
+                    FeedbackPolicyBand::Indeterminate
+                }
+            }
+        }
+    }
+
+    /// Classify an entire productivity report under these policy thresholds.
+    #[must_use]
+    pub fn classify_report(self, report: &SccProductivityReport) -> FeedbackPolicyBand {
+        if !self.is_valid() {
+            return FeedbackPolicyBand::Indeterminate;
+        }
+        if report.status == ProductivityStatus::SignedOrUnsupported {
+            return FeedbackPolicyBand::SignedOrUnsupported;
+        }
+        let mut worst = FeedbackPolicyBand::Acceptable;
+        for block in &report.blocks {
+            let band = self.classify_block(block);
+            if band_severity(band) > band_severity(worst) {
+                worst = band;
+            }
+        }
+        worst
+    }
+}
+
+const fn band_severity(band: FeedbackPolicyBand) -> u8 {
+    match band {
+        FeedbackPolicyBand::Acceptable => 0,
+        FeedbackPolicyBand::WarningHighFeedback => 1,
+        FeedbackPolicyBand::StrictBlockedFeedback => 2,
+        FeedbackPolicyBand::Indeterminate => 3,
+        FeedbackPolicyBand::Singular => 4,
+        FeedbackPolicyBand::NonProductive => 5,
+        FeedbackPolicyBand::SignedOrUnsupported => 6,
+    }
 }
 
 /// A nonzero supply coefficient, in original matrix coordinates.
@@ -115,11 +234,7 @@ pub fn preflight_scc_productivity(matrix: &CscMatrix) -> SccProductivityReport {
             continue;
         }
         let bounds = radius_bounds(nodes.len(), &coefficients);
-        let status = bounds
-            .filter(|[lo, hi]| classify(*lo) == classify(*hi))
-            .map_or(ProductivityStatus::SignedOrUnsupported, |[lo, _]| {
-                classify(lo)
-            });
+        let status = classify_bounds(bounds);
         blocks.push(SccBlockDiagnostic {
             nodes,
             edges,
@@ -133,12 +248,18 @@ pub fn preflight_scc_productivity(matrix: &CscMatrix) -> SccProductivityReport {
         .any(|b| b.status == ProductivityStatus::NonProductive)
     {
         ProductivityStatus::NonProductive
+    } else if blocks
+        .iter()
+        .any(|b| b.status == ProductivityStatus::Singular)
+    {
+        ProductivityStatus::Singular
+    } else if blocks
+        .iter()
+        .any(|b| b.status == ProductivityStatus::Indeterminate)
+    {
+        ProductivityStatus::Indeterminate
     } else {
-        blocks
-            .iter()
-            .map(|b| b.status)
-            .max()
-            .unwrap_or(ProductivityStatus::Productive)
+        ProductivityStatus::Productive
     };
     let max_rho = blocks.iter().try_fold(0.0_f64, |largest, block| {
         block.rho.map(|rho| largest.max(rho))
@@ -151,15 +272,21 @@ pub fn preflight_scc_productivity(matrix: &CscMatrix) -> SccProductivityReport {
     }
 }
 
-fn classify(rho: f64) -> ProductivityStatus {
-    if rho >= 1.0 - NONPRODUCTIVE_TOLERANCE {
+fn classify_bounds(bounds: Option<[f64; 2]>) -> ProductivityStatus {
+    let Some([lo, hi]) = bounds else {
+        return ProductivityStatus::Indeterminate;
+    };
+    if !lo.is_finite() || !hi.is_finite() || lo > hi {
+        return ProductivityStatus::Indeterminate;
+    }
+    if lo > 1.0 + NONPRODUCTIVE_TOLERANCE {
         ProductivityStatus::NonProductive
-    } else if rho >= 0.80 {
-        ProductivityStatus::StrictBlockedFeedback
-    } else if rho >= 0.70 {
-        ProductivityStatus::WarningHighFeedback
-    } else {
+    } else if lo >= 1.0 - NONPRODUCTIVE_TOLERANCE && hi <= 1.0 + NONPRODUCTIVE_TOLERANCE {
+        ProductivityStatus::Singular
+    } else if hi < 1.0 - NONPRODUCTIVE_TOLERANCE {
         ProductivityStatus::Productive
+    } else {
+        ProductivityStatus::Indeterminate
     }
 }
 
@@ -230,36 +357,143 @@ fn radius_bounds(n: usize, entries: &[(usize, usize, f64)]) -> Option<[f64; 2]> 
         return rho.is_finite().then_some([rho, rho]);
     }
 
-    let scale = entries
+    let mut log_entries = Vec::with_capacity(entries.len());
+    for &(row, col, value) in entries {
+        if !value.is_finite() || value <= 0.0 {
+            return None;
+        }
+        log_entries.push((row, col, value.ln()));
+    }
+
+    let phi = balance_log_matrix(n, &log_entries)?;
+    let max_log = log_entries
         .iter()
-        .map(|(_, _, value)| *value)
-        .fold(0.0, f64::max);
+        .map(|&(row, col, log_v)| log_v + phi[col] - phi[row])
+        .fold(f64::NEG_INFINITY, f64::max);
+    if !max_log.is_finite() {
+        return None;
+    }
+
+    let mut scaled_entries = Vec::with_capacity(log_entries.len());
+    let mut row_eps = vec![0.0_f64; n];
+    for &(row, col, log_v) in &log_entries {
+        let weight = (log_v + phi[col] - phi[row] - max_log).exp();
+        if weight == 0.0 {
+            // Preserve a conservative Collatz-Wielandt upper bound if extreme dynamic range underflows.
+            row_eps[row] += f64::MIN_POSITIVE;
+        } else {
+            scaled_entries.push((row, col, weight));
+        }
+    }
+
+    collatz_wielandt_bounds(n, &scaled_entries, &row_eps, max_log)
+}
+
+/// Damped log-domain Osborne balancing keeps multiscale cycle products well-conditioned.
+fn balance_log_matrix(n: usize, log_entries: &[(usize, usize, f64)]) -> Option<Vec<f64>> {
+    let node_count = f64::from(u32::try_from(n).ok()?);
+    let mut phi = vec![0.0_f64; n];
+    let mut row_max = vec![f64::NEG_INFINITY; n];
+    let mut col_max = vec![f64::NEG_INFINITY; n];
+    let mut row_sum = vec![0.0_f64; n];
+    let mut col_sum = vec![0.0_f64; n];
+    for _ in 0..MAX_BALANCING_SWEEPS {
+        row_max.fill(f64::NEG_INFINITY);
+        col_max.fill(f64::NEG_INFINITY);
+        row_sum.fill(0.0);
+        col_sum.fill(0.0);
+        for &(row, col, log_v) in log_entries {
+            let shifted = log_v + phi[col] - phi[row];
+            row_max[row] = row_max[row].max(shifted);
+            col_max[col] = col_max[col].max(shifted);
+        }
+        for &(row, col, log_v) in log_entries {
+            let shifted = log_v + phi[col] - phi[row];
+            row_sum[row] += (shifted - row_max[row]).exp();
+            col_sum[col] += (shifted - col_max[col]).exp();
+        }
+        let mut max_imbalance = 0.0_f64;
+        for i in 0..n {
+            if !row_max[i].is_finite()
+                || !col_max[i].is_finite()
+                || row_sum[i] <= 0.0
+                || col_sum[i] <= 0.0
+            {
+                continue;
+            }
+            let r_i = row_max[i] + row_sum[i].ln();
+            let c_i = col_max[i] + col_sum[i].ln();
+            let delta = r_i - c_i;
+            max_imbalance = max_imbalance.max(delta.abs());
+            phi[i] += 0.25 * delta;
+        }
+        let mean_phi = phi.iter().sum::<f64>() / node_count;
+        for value in &mut phi {
+            *value -= mean_phi;
+        }
+        if max_imbalance < BALANCING_TOLERANCE {
+            break;
+        }
+    }
+    Some(phi)
+}
+
+fn collatz_wielandt_bounds(
+    n: usize,
+    scaled_entries: &[(usize, usize, f64)],
+    row_eps: &[f64],
+    max_log: f64,
+) -> Option<[f64; 2]> {
     let mut x = vec![1.0; n];
     let mut y = vec![0.0; n];
     let mut lower = 0.0_f64;
     let mut upper = f64::INFINITY;
     for _ in 0..MAX_ITERATIONS {
         y.fill(0.0);
-        for &(row, col, value) in entries {
-            y[row] += (value / scale) * x[col];
+        for &(row, col, weight) in scaled_entries {
+            y[row] += weight * x[col];
         }
-        let mut lo = f64::INFINITY;
-        let mut hi = 0.0_f64;
-        let mut norm = 0.0_f64;
-        for (a, b) in x.iter().zip(y.iter_mut()) {
-            let ratio = *b / *a;
-            lo = lo.min(ratio);
-            hi = hi.max(ratio);
-            *b += *a; // Shift by identity to handle periodic components.
-            norm = norm.max(*b);
+        let x_max = x.iter().copied().fold(0.0_f64, f64::max);
+        let mut lo_iter = f64::INFINITY;
+        let mut hi_iter = 0.0_f64;
+        let mut total_x = 0.0_f64;
+        let mut total_y = 0.0_f64;
+        for ((&a, &b), &eps) in x.iter().zip(&y).zip(row_eps) {
+            lo_iter = lo_iter.min(b / a);
+            hi_iter = hi_iter.max((b + eps * x_max) / a);
+            total_x += a;
+            total_y += b;
         }
-        lower = lower.max(lo * scale);
-        upper = upper.min(hi * scale);
-        if upper - lower <= 1e-13 * upper {
+        if lo_iter > 0.0 && lo_iter.is_finite() {
+            let candidate_lower = (lo_iter.ln() + max_log).exp();
+            if candidate_lower.is_finite() {
+                lower = lower.max(candidate_lower);
+            }
+        }
+        if hi_iter > 0.0 && hi_iter.is_finite() {
+            let candidate_upper = (hi_iter.ln() + max_log).exp();
+            if candidate_upper.is_finite() {
+                upper = upper.min(candidate_upper);
+            }
+        }
+        if upper.is_finite() && upper - lower <= 1e-13 * upper {
             break;
         }
-        for (a, b) in x.iter_mut().zip(&y) {
-            *a = (*b / norm).max(f64::MIN_POSITIVE);
+        let shift = if total_y > 0.0 && total_x > 0.0 && (total_y / total_x).is_finite() {
+            total_y / total_x
+        } else {
+            1.0
+        };
+        let mut norm = 0.0_f64;
+        for (&a, b) in x.iter().zip(y.iter_mut()) {
+            *b += shift * a;
+            norm = norm.max(*b);
+        }
+        if !norm.is_finite() || norm <= 0.0 {
+            return None;
+        }
+        for (a, &b) in x.iter_mut().zip(&y) {
+            *a = (b / norm).max(f64::MIN_POSITIVE);
         }
     }
     (lower.is_finite() && upper.is_finite()).then_some([lower.min(upper), upper])
@@ -286,27 +520,73 @@ mod tests {
     }
 
     #[test]
-    fn unit_diagonal_does_not_certify_two_cycle() {
-        for (feedback, rho) in [(1.25, 1.25_f64.sqrt()), (1.0, 1.0)] {
-            let report = preflight(2, &[(0, 1, 1.0), (1, 0, feedback)]);
-            assert_eq!(report.status, ProductivityStatus::NonProductive);
-            assert!((report.max_rho.unwrap() - rho).abs() < 1e-14);
-            assert_eq!(report.blocks[0].nodes, vec![0, 1]);
-            assert_eq!(report.blocks[0].edges.len(), 2);
-        }
+    fn unit_diagonal_distinguishes_singular_and_nonproductive_two_cycles() {
+        let nonproductive = preflight(2, &[(0, 1, 1.0), (1, 0, 1.25)]);
+        assert_eq!(nonproductive.status, ProductivityStatus::NonProductive);
+        assert!((nonproductive.max_rho.unwrap() - 1.25_f64.sqrt()).abs() < 1e-14);
+        assert_eq!(nonproductive.blocks[0].nodes, vec![0, 1]);
+        assert_eq!(nonproductive.blocks[0].edges.len(), 2);
+
+        let singular = preflight(2, &[(0, 1, 1.0), (1, 0, 1.0)]);
+        assert_eq!(singular.status, ProductivityStatus::Singular);
+        assert!((singular.max_rho.unwrap() - 1.0).abs() < 1e-14);
+        assert_eq!(singular.blocks[0].nodes, vec![0, 1]);
+        assert_eq!(singular.blocks[0].edges.len(), 2);
     }
 
     #[test]
-    fn single_node_feedback_thresholds_and_nonpositive_diagonal() {
-        for (rho, status) in [
-            (0.75, ProductivityStatus::WarningHighFeedback),
-            (0.85, ProductivityStatus::StrictBlockedFeedback),
-            (1.05, ProductivityStatus::NonProductive),
+    fn mathematical_status_decouples_from_configurable_policy_bands() {
+        let defaults = FeedbackPolicyThresholds::default();
+        let custom = FeedbackPolicyThresholds::new(0.60, 0.90);
+        for (rho, expected_math, expected_default_band, expected_custom_band) in [
+            (
+                0.50,
+                ProductivityStatus::Productive,
+                FeedbackPolicyBand::Acceptable,
+                FeedbackPolicyBand::Acceptable,
+            ),
+            (
+                0.75,
+                ProductivityStatus::Productive,
+                FeedbackPolicyBand::WarningHighFeedback,
+                FeedbackPolicyBand::WarningHighFeedback,
+            ),
+            (
+                0.85,
+                ProductivityStatus::Productive,
+                FeedbackPolicyBand::StrictBlockedFeedback,
+                FeedbackPolicyBand::WarningHighFeedback,
+            ),
+            (
+                1.00,
+                ProductivityStatus::Singular,
+                FeedbackPolicyBand::Singular,
+                FeedbackPolicyBand::Singular,
+            ),
+            (
+                1.05,
+                ProductivityStatus::NonProductive,
+                FeedbackPolicyBand::NonProductive,
+                FeedbackPolicyBand::NonProductive,
+            ),
         ] {
             let report = preflight(1, &[(0, 0, rho)]);
-            assert_eq!(report.status, status);
+            assert_eq!(report.status, expected_math);
             assert_eq!(report.max_rho, Some(rho));
+            assert_eq!(defaults.classify_report(&report), expected_default_band);
+            assert_eq!(custom.classify_report(&report), expected_custom_band);
         }
+
+        let invalid = FeedbackPolicyThresholds::new(0.90, 0.80);
+        assert_eq!(
+            invalid.classify_report(&preflight(1, &[(0, 0, 0.5)])),
+            FeedbackPolicyBand::Indeterminate
+        );
+        let out_of_range = FeedbackPolicyThresholds::new(0.70, 1.0);
+        assert_eq!(
+            out_of_range.classify_report(&preflight(1, &[(0, 0, 0.5)])),
+            FeedbackPolicyBand::Indeterminate
+        );
     }
 
     #[test]
@@ -315,19 +595,47 @@ mod tests {
         assert_eq!(report.status, ProductivityStatus::Productive);
         assert_eq!(report.max_rho, Some(0.0));
         assert_eq!(report.blocks, []);
+        let signed = preflight(2, &[(0, 1, -1.0)]);
+        assert_eq!(signed.status, ProductivityStatus::SignedOrUnsupported);
         assert_eq!(
-            preflight(2, &[(0, 1, -1.0)]).status,
-            ProductivityStatus::SignedOrUnsupported
+            FeedbackPolicyThresholds::default().classify_report(&signed),
+            FeedbackPolicyBand::SignedOrUnsupported
         );
     }
 
     #[test]
-    fn iterative_bounds_cover_periodic_component() {
-        let report = preflight(4, &[(0, 1, 0.5), (1, 2, 1.0), (2, 0, 0.8), (2, 3, 1e9)]);
-        let [lo, hi] = report.blocks[0].rho_bounds.unwrap();
+    fn iterative_bounds_cover_periodic_and_multiscale_three_cycles() {
+        let defaults = FeedbackPolicyThresholds::default();
+
+        let periodic = preflight(4, &[(0, 1, 0.5), (1, 2, 1.0), (2, 0, 0.8), (2, 3, 1e9)]);
+        let [lo, hi] = periodic.blocks[0].rho_bounds.unwrap();
         let expected = 0.4_f64.cbrt();
         assert!(lo <= expected + 1e-14 && hi >= expected - 1e-14);
         assert!(hi - lo < 1e-10);
-        assert_eq!(report.status, ProductivityStatus::WarningHighFeedback);
+        assert_eq!(periodic.status, ProductivityStatus::Productive);
+        assert_eq!(
+            defaults.classify_report(&periodic),
+            FeedbackPolicyBand::WarningHighFeedback
+        );
+
+        let multiscale_singular = preflight(3, &[(0, 1, 1e-20), (1, 2, 1e10), (2, 0, 1e10)]);
+        let [s_lo, s_hi] = multiscale_singular.blocks[0].rho_bounds.unwrap();
+        assert!(s_hi - s_lo < 1e-12);
+        assert!((multiscale_singular.max_rho.unwrap() - 1.0).abs() < 1e-12);
+        assert_eq!(multiscale_singular.status, ProductivityStatus::Singular);
+
+        let multiscale_nonproductive = preflight(3, &[(0, 1, 2e-20), (1, 2, 1e10), (2, 0, 1e10)]);
+        assert_eq!(
+            multiscale_nonproductive.status,
+            ProductivityStatus::NonProductive
+        );
+        assert!((multiscale_nonproductive.max_rho.unwrap() - 2.0_f64.cbrt()).abs() < 1e-12);
+
+        let multiscale_warning = preflight(3, &[(0, 1, 0.5e-20), (1, 2, 1e10), (2, 0, 1e10)]);
+        assert_eq!(multiscale_warning.status, ProductivityStatus::Productive);
+        assert_eq!(
+            defaults.classify_report(&multiscale_warning),
+            FeedbackPolicyBand::WarningHighFeedback
+        );
     }
 }

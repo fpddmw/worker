@@ -23,9 +23,9 @@ checkPaths:
   - crates/solver-worker/src/bin/snapshot_builder.rs
   - crates/solver-worker/src/compiled_graph.rs
   - crates/solver-worker/src/snapshot_artifacts.rs
-lastReviewedAt: 2026-12-01
+lastReviewedAt: 2026-12-02
 lastReviewedCommit: eb84fc9ba7cfea3f41124ed00647617e36e87941
-lastReviewedNote: "Worker #397 reviewed the scoped SCC diagnostic and selected-tier annual-volume eligibility."
+lastReviewedNote: "Worker #397/#398 reviewed the scoped SCC diagnostic, broader annual-volume parsing, and non-blocking incomplete-tier fallback."
 related:
   - docs/provider-linking.en.md
   - AGENTS.md
@@ -84,7 +84,7 @@ Worker 按 `(Flow UUID, resolved version)` 为定量参考交换建立索引。�
 
 1. **供应区域。** 优先使用该笔交换可用的 `exchange.location`，其次使用该过程可用的所在地，两者均不可用时记为未指定。
 2. **地域层级。** 按同一地方行政区、同一国家、同一区域、全球、其他的顺序，取第一个非空层级。跨层级的产量不参与比较。
-3. **年产量。** 接受完整的有限正数、物理单位和明确的年度期间。多个非空语言版本须换算到精确 Flow 参考单位后相符。占位文字、未知单位和不兼容量纲不参与权重。选中层级至少有两个候选且全部合格时才按产量比例分配。存在未合格候选时整层均分并记录 `annual_volume_fallback_reason = incomplete_annual_volume_tier`。单一候选仍承接全部需求。产量统计边界与重复申报仍需查证。
+3. **年产量。** 接受完整的有限正数（含可选空格与科学计数法）、可比物理单位和明确的年度期间。多个非空语言版本须换算到精确 Flow 参考单位后相符。占位文字、未知单位、不兼容量纲及大小写歧义前缀（如 `mJ`/`mWh`/`ML`）不参与权重。选中层级至少有两个候选且全部合格时才按产量比例分配。存在未合格候选时整层均分，在编译决策中记录 `annual_volume_fallback_reason = incomplete_annual_volume_tier`（保持 `used_equal_fallback = false` 以免默认就绪检查因年产量缺失大面积阻断）。单一候选仍承接全部需求。产量统计边界与重复申报仍需查证。
 
 ## 写入矩阵并检查边界
 

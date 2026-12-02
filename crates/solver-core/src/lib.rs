@@ -16,6 +16,7 @@ pub use service::{
     TimedSolveResult,
 };
 pub use validator::{
-    MatrixStats, ProductivityStatus, SccBlockDiagnostic, SccEdge, SccProductivityReport,
-    ValidationReport, ValidationStatus, preflight_scc_productivity,
+    FeedbackPolicyBand, FeedbackPolicyThresholds, MatrixStats, ProductivityStatus,
+    SccBlockDiagnostic, SccEdge, SccProductivityReport, ValidationReport, ValidationStatus,
+    preflight_scc_productivity,
 };

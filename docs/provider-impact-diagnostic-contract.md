@@ -17,9 +17,9 @@ checkPaths:
   - crates/solver-worker/src/bin/snapshot_builder/**
   - crates/solver-worker/tests/provider_impact_cli.rs
   - crates/solver-worker/tests/fixtures/provider_impact_v1/**
-lastReviewedAt: 2026-12-01
+lastReviewedAt: 2026-12-02
 lastReviewedCommit: "3cba273e5e029fadd62278498116cc27240186de"
-lastReviewedNote: "Worker #397 reviewed the scoped SCC diagnostic and selected-tier annual-volume eligibility."
+lastReviewedNote: "Worker #397/#398 updated singular-template fixture to volume-lineage-evidence-v3 and reviewed non-blocking annual-volume fallback."
 related:
   - AGENTS.md
   - .docpact/config.yaml

@@ -23,9 +23,9 @@ checkPaths:
   - crates/solver-worker/src/bin/snapshot_builder.rs
   - crates/solver-worker/src/compiled_graph.rs
   - crates/solver-worker/src/snapshot_artifacts.rs
-lastReviewedAt: 2026-12-01
+lastReviewedAt: 2026-12-02
 lastReviewedCommit: eb84fc9ba7cfea3f41124ed00647617e36e87941
-lastReviewedNote: "Worker #397 reviewed the scoped SCC diagnostic and selected-tier annual-volume eligibility."
+lastReviewedNote: "Worker #397/#398 reviewed the scoped SCC diagnostic, broader annual-volume parsing, and non-blocking incomplete-tier fallback."
 related:
   - docs/provider-linking.md
   - AGENTS.md
@@ -84,7 +84,7 @@ The default `split_by_process_volume` policy applies the same candidate rules du
 
 1. **Supply region.** Use a usable `exchange.location` first, then the location of the Process containing the exchange. If neither is usable, record an unspecified region.
 2. **Geographic tier.** Select the first nonempty tier in this order: same subnational area, same country, same region, global, other. Volumes in other tiers do not compete.
-3. **Annual volume.** Accept a complete positive finite amount and physical unit with an explicit annual period. Nonempty language variants must agree after normalization to the exact Flow reference unit. Reject placeholder prose, unknown units and incompatible dimensions. Use proportional weights only if every member of a selected tier of two or more is eligible. Otherwise use equal weights throughout the selected tier and record `annual_volume_fallback_reason = incomplete_annual_volume_tier`. A one-provider tier still receives the whole share. Reporting boundaries and duplicated production claims remain interpretation questions.
+3. **Annual volume.** Accept a complete positive finite amount (including optional whitespace and scientific notation) and compatible physical unit with an explicit annual period. Nonempty language variants must agree after normalization to the exact Flow reference unit. Reject placeholder prose, unknown units, incompatible dimensions, and ambiguous-case SI prefixes (such as `mJ`/`mWh`/`ML`). Use proportional weights only if every member of a selected tier of two or more is eligible. Otherwise use equal weights throughout the selected tier and record `annual_volume_fallback_reason = incomplete_annual_volume_tier` (keeping `used_equal_fallback = false` so default readiness does not block on missing annual volume). A one-provider tier still receives the whole share. Reporting boundaries and duplicated production claims remain interpretation questions.
 
 ## Write the matrix and check the boundary
 

@@ -41,9 +41,9 @@ checkPaths:
   - scripts/docpact
   - scripts/docpact-gate.sh
   - scripts/install-git-hooks.sh
-lastReviewedAt: 2026-12-01
+lastReviewedAt: 2026-12-02
 lastReviewedCommit: 8691b806408be110db06162d2c143ea5a29901af
-lastReviewedNote: "Worker #397 adds focused proof for SCC productivity and compatible annual-volume tiers."
+lastReviewedNote: "Worker #397/#398 adds focused proof for mathematical SCC productivity, policy thresholds, multiscale bounds, and non-blocking incomplete annual-volume tiers."
 related:
   - ../../AGENTS.md
   - ../../.docpact/config.yaml
@@ -342,9 +342,9 @@ setup. Do not use a production API call to qualify target selection.
 
 ## SCC productivity and volume eligibility
 
-Run `cargo test -p solver-core validator::` for the additive `preflight_scc_productivity` API on the nonnegative supply convention `M = I - T`. Check unit-diagonal feedback, singular blocks, the 0.70 and 0.80 bands, and an acyclic graph with widely separated coefficients. Large-block estimates include lower and upper bounds. If the bounds straddle a classification threshold, the status remains unsupported. This preflight does not alter the existing factorization or readiness result.
+Run `cargo test -p solver-core validator::` for the additive `preflight_scc_productivity` API on the nonnegative supply convention `M = I - T`. Check unit-diagonal feedback, `Singular` (`rho ~= 1`) vs `NonProductive` (`rho > 1`) vs `Indeterminate` states, configurable `FeedbackPolicyThresholds` (`0.70` and `0.80` defaults), multiscale 3-cycles, and an acyclic graph with widely separated coefficients. Large-block estimates use log-domain diagonal balancing and include lower and upper bounds; if the bounds straddle `1.0 ± tol`, the mathematical status remains `Indeterminate`. This preflight does not alter the existing factorization or readiness result.
 
-Run `cargo test -p solver-worker --bin snapshot_builder split_by_process_volume` and `cargo test -p solver-worker --bin snapshot_builder annual_volume` for compatible normalization, placeholder rejection, complete-tier weighting and equal fallback. These tests also exercise the unchanged geographic and model-lineage selection order.
+Run `cargo test -p solver-worker --bin snapshot_builder split_by_process_volume`, `cargo test -p solver-worker --bin snapshot_builder annual_volume`, and `cargo test -p solver-worker --lib incomplete_annual_volume_tier_does_not_block_default_readiness` for compatible normalization, placeholder rejection, complete-tier weighting, equal fallback with `used_equal_fallback = false` (non-blocking for default readiness), and `annual_volume_fallback_reason = incomplete_annual_volume_tier`. These tests also exercise the unchanged geographic and model-lineage selection order.
 
 ## Validation Matrix
 
